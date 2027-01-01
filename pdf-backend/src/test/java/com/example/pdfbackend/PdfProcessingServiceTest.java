@@ -121,4 +121,21 @@ public class PdfProcessingServiceTest {
             assertEquals(1, doc.getNumberOfPages());
         }
     }
+
+    @Test
+    void rejectsIncompleteOrdersAndEmptyResults() {
+        assertThrows(IllegalArgumentException.class, () -> service.rearrangePages(samplePdfBytes, "1"));
+        assertThrows(IllegalArgumentException.class, () -> service.deletePages(samplePdfBytes, "1-2"));
+        assertThrows(IllegalArgumentException.class, () -> service.splitPdf(samplePdfBytes, "1,3"));
+    }
+
+    @Test
+    void honorsLandscapeAndAllowsIntentionalCopies() throws Exception {
+        try (PDDocument sheet = PDDocument.load(service.generatePagesPerSheet(samplePdfBytes, 2, "Landscape", "standard"));
+             PDDocument copies = PDDocument.load(service.rearrangePages(samplePdfBytes, "2,1,2"))) {
+            var box = sheet.getPage(0).getMediaBox();
+            assertTrue(box.getWidth() > box.getHeight());
+            assertEquals(3, copies.getNumberOfPages());
+        }
+    }
 }

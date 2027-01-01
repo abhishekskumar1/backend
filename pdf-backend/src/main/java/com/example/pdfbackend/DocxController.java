@@ -65,6 +65,12 @@ public class DocxController {
             throw new IllegalArgumentException("Please upload at least 2 files to merge.");
         }
 
+        long total = 0;
+        for (MultipartFile file : files) {
+            validateFile(file);
+            total += file.getSize();
+        }
+        if (total > 50L * 1024 * 1024) throw new IllegalArgumentException("Merge limit is 50 MB total.");
         byte[] resultBytes = pdfService.mergePdfs(files);
         return buildPdfResponse(resultBytes, "Merged_Document.pdf");
     }

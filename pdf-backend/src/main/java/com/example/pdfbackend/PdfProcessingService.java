@@ -16,6 +16,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.graphics.image.*;
+import org.apache.pdfbox.cos.*;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
 
 @Service
 public class PdfProcessingService {
@@ -25,83 +30,48 @@ public class PdfProcessingService {
     // ==========================================
     public byte[] generatePagesPerSheet(byte[] inputBytes, int pagesPerSheet, String paperSize, String mode) throws Exception {
 
+        if (!Set.of(2,4,8,16).contains(pagesPerSheet) || !Set.of("standard","foldable").contains(mode))
+            throw new IllegalArgumentException("Choose a supported layout and 2, 4, 8 or 16 pages per sheet.");
         PDRectangle outSize = switch (paperSize.toUpperCase(Locale.ROOT)) {
             case "A3" -> PDRectangle.A3;
             case "LETTER" -> PDRectangle.LETTER;
             case "LEGAL" -> PDRectangle.LEGAL;
-            default -> PDRectangle.A4;
+            case "LANDSCAPE" -> new PDRectangle(PDRectangle.A4.getHeight(), PDRectangle.A4.getWidth());
+            case "PORTRAIT", "A4" -> PDRectangle.A4;
+            default -> throw new IllegalArgumentException("Unsupported sheet size.");
         };
 
         boolean foldable = mode != null && mode.toLowerCase(Locale.ROOT).startsWith("fold");
 
-        try (PDDocument src = PDDocument.load(inputBytes);
+        try (PDDocument src = openPdf(inputBytes);
              PDDocument dest = new PDDocument();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             int srcCount = src.getNumberOfPages();
             LayerUtility layer = new LayerUtility(dest);
 
-            if (!foldable) {
-                // ===== STANDARD: sequential pages 1..n =====
-                int totalSheets = (int) Math.ceil(srcCount / (double) pagesPerSheet);
-                for (int i = 0; i < totalSheets; i++) {
-                    PDPage outPage = new PDPage(outSize);
-                    dest.addPage(outPage);
-
-                    try (PDPageContentStream cs = new PDPageContentStream(dest, outPage)) {
-                        for (int j = 0; j < pagesPerSheet; j++) {
-                            int srcIndex1 = (i * pagesPerSheet) + j + 1;
-                            if (srcIndex1 <= srcCount) {
-                                drawOne(layer, dest, src, cs, srcIndex1 - 1, j, pagesPerSheet, outSize);
-                            }
-                        }
-                    }
-                }
-            } else {
-                // ===== FOLDABLE BOOKLET LOGIC =====
-                int totalSheets = (int) Math.ceil(srcCount / (double) (pagesPerSheet * 2));
-
-                // 1) Fronts
-                for (int i = 0; i < totalSheets; i++) {
-                    PDPage outPage = new PDPage(outSize);
-                    dest.addPage(outPage);
-
-                    int batchStart0 = i * (pagesPerSheet * 2);
-
-                    try (PDPageContentStream cs = new PDPageContentStream(dest, outPage)) {
-                        for (int j = 0; j < pagesPerSheet; j++) {
-                            int srcIndex1 = batchStart0 + (j * 2) + 1;
-                            if (srcIndex1 <= srcCount) {
-                                drawOne(layer, dest, src, cs, srcIndex1 - 1, j, pagesPerSheet, outSize);
-                            }
-                        }
-                    }
-                }
-
-                // 2) Backs
-                int cols = gridCols(pagesPerSheet);
-                for (int i = 0; i < totalSheets; i++) {
-                    PDPage outPage = new PDPage(outSize);
-                    dest.addPage(outPage);
-
-                    int batchStart0 = i * (pagesPerSheet * 2);
-
-                    try (PDPageContentStream cs = new PDPageContentStream(dest, outPage)) {
-                        for (int j = 0; j < pagesPerSheet; j++) {
+            int cols = columns(pagesPerSheet, outSize, foldable);
+            int sides = (srcCount + pagesPerSheet - 1) / pagesPerSheet;
+            if (foldable) sides += sides % 2;
+            // Impose consecutive booklet pairs (last, first), then (second, penultimate).
+            // Stack pairs down the sheet when printing more than one booklet spread.
+            for (int side = 0; side < sides; side++) {
+                PDPage page = new PDPage(outSize);
+                dest.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(dest, page)) {
+                    for (int j = 0; j < pagesPerSheet; j++) {
+                        int index = side * pagesPerSheet + j;
+                        if (foldable) {
                             int row = j / cols;
                             int col = j % cols;
-                            int reversedCol = cols - 1 - col;
-                            int reversedPos = row * cols + reversedCol;
-
-                            int srcIndex1 = batchStart0 + (reversedPos * 2) + 2;
-                            if (srcIndex1 <= srcCount) {
-                                drawOne(layer, dest, src, cs, srcIndex1 - 1, j, pagesPerSheet, outSize);
-                            }
+                            int pair = row * (cols / 2) + (side % 2 == 0 ? col / 2 : (cols - 1 - col) / 2);
+                            int low = (side / 2) * pagesPerSheet + 2 * pair + side % 2;
+                            index = (col % 2 == side % 2) ? sides * pagesPerSheet - 1 - low : low;
                         }
+                        if (index < srcCount) drawOne(layer, dest, src, cs, index, j, pagesPerSheet, cols, outSize);
                     }
                 }
             }
-
             dest.save(out);
             return out.toByteArray();
         }
@@ -116,10 +86,10 @@ public class PdfProcessingService {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             for (MultipartFile file : files) {
                 if (file != null && !file.isEmpty()) {
-                    PDDocument src = PDDocument.load(file.getBytes());
+                    PDDocument src = openPdf(file.getBytes());
                     srcDocs.add(src);
                     for (int i = 0; i < src.getNumberOfPages(); i++) {
-                        dest.importPage(src.getPage(i));
+                        copyPage(dest, src.getPage(i));
                     }
                 }
             }
@@ -138,7 +108,7 @@ public class PdfProcessingService {
     // 3. SPLIT / CUT PDF (Extracts requested page ranges)
     // ==========================================
     public byte[] splitPdf(byte[] inputBytes, String pagesStr) throws Exception {
-        try (PDDocument src = PDDocument.load(inputBytes);
+        try (PDDocument src = openPdf(inputBytes);
              PDDocument dest = new PDDocument();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
@@ -146,7 +116,7 @@ public class PdfProcessingService {
             List<Integer> pagesToKeep = parsePageListOrRange(pagesStr, total);
             for (int p : pagesToKeep) {
                 if (p >= 1 && p <= total) {
-                    dest.importPage(src.getPage(p - 1));
+                    copyPage(dest, src.getPage(p - 1));
                 }
             }
             dest.save(out);
@@ -158,10 +128,39 @@ public class PdfProcessingService {
     // 4. COMPRESS PDF
     // ==========================================
     public byte[] compressPdf(byte[] inputBytes, String level) throws Exception {
-        try (PDDocument doc = PDDocument.load(inputBytes);
+        try (PDDocument doc = openPdf(inputBytes);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            float quality = switch (level) {
+                case "low" -> 0.90f;
+                case "medium", "recommended" -> 0.72f;
+                case "high" -> 0.48f;
+                default -> throw new IllegalArgumentException("Select a compression level.");
+            };
+            Set<COSDictionary> seen = new HashSet<>();
+            for (PDPage page : doc.getPages()) compressImages(doc, page.getResources(), seen, quality);
             doc.save(out);
-            return out.toByteArray();
+            return out.size() < inputBytes.length ? out.toByteArray() : inputBytes;
+        }
+    }
+
+    // Keep text and vectors intact. Skip transparency, masks and non-RGB images.
+    private void compressImages(PDDocument doc, PDResources resources, Set<COSDictionary> seen, float quality) throws IOException {
+        if (resources == null || !seen.add(resources.getCOSObject())) return;
+        for (COSName name : resources.getXObjectNames()) {
+            var object = resources.getXObject(name);
+            if (object instanceof PDFormXObject form) {
+                compressImages(doc, form.getResources(), seen, quality);
+            } else if (object instanceof PDImageXObject image) {
+                var stream = image.getCOSObject();
+                long pixels = (long)image.getWidth() * image.getHeight();
+                if (pixels < 16384 || pixels > 16000000 || image.isStencil()
+                        || stream.containsKey(COSName.MASK) || stream.containsKey(COSName.SMASK)
+                        || !(image.getColorSpace() instanceof org.apache.pdfbox.pdmodel.graphics.color.PDDeviceRGB
+                             || (image.getColorSpace() instanceof org.apache.pdfbox.pdmodel.graphics.color.PDICCBased icc && icc.getNumberOfComponents() == 3))) continue;
+                BufferedImage decoded = image.getImage();
+                PDImageXObject jpeg = JPEGFactory.createFromImage(doc, decoded, quality);
+                if (jpeg.getCOSObject().getLength() < stream.getLength()) resources.put(name, jpeg);
+            }
         }
     }
 
@@ -169,16 +168,18 @@ public class PdfProcessingService {
     // 5. DELETE PAGES (Deletes specified pages or ranges)
     // ==========================================
     public byte[] deletePages(byte[] inputBytes, String pagesStr) throws Exception {
-        try (PDDocument src = PDDocument.load(inputBytes);
+        try (PDDocument src = openPdf(inputBytes);
              PDDocument dest = new PDDocument();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             int totalPages = src.getNumberOfPages();
             Set<Integer> pagesToDelete = new HashSet<>(parsePageListOrRange(pagesStr, totalPages));
 
+            if (pagesToDelete.size() == totalPages)
+                throw new IllegalArgumentException("Keep at least one page.");
             for (int i = 1; i <= totalPages; i++) {
                 if (!pagesToDelete.contains(i)) {
-                    dest.importPage(src.getPage(i - 1));
+                    copyPage(dest, src.getPage(i - 1));
                 }
             }
 
@@ -191,23 +192,15 @@ public class PdfProcessingService {
     // 6. REARRANGE PAGES (Sequences pages by custom order)
     // ==========================================
     public byte[] rearrangePages(byte[] inputBytes, String order) throws Exception {
-        try (PDDocument src = PDDocument.load(inputBytes);
+        try (PDDocument src = openPdf(inputBytes);
              PDDocument dest = new PDDocument();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             int total = src.getNumberOfPages();
-            if (order != null && !order.isBlank()) {
-                String[] tokens = order.replaceAll("\\s+", "").split(",");
-                for (String token : tokens) {
-                    try {
-                        int pageNum = Integer.parseInt(token.trim());
-                        if (pageNum >= 1 && pageNum <= total) {
-                            dest.importPage(src.getPage(pageNum - 1));
-                        }
-                    } catch (NumberFormatException ignored) {}
-                }
-            }
-
+            List<Integer> sequence = parsePageListOrRange(order, total, true);
+            if (new HashSet<>(sequence).size() != total)
+                throw new IllegalArgumentException("Include all " + total + " pages at least once. Use Extract to keep only a subset.");
+            for (int number : sequence) copyPage(dest, src.getPage(number - 1));
             dest.save(out);
             return out.toByteArray();
         }
@@ -217,7 +210,7 @@ public class PdfProcessingService {
     // 7. ADD PAGE NUMBERS (Fully Working)
     // ==========================================
     public byte[] addPageNumbers(byte[] inputBytes, String position, String margin, int startNumber, String format) throws Exception {
-        try (PDDocument doc = PDDocument.load(inputBytes);
+        try (PDDocument doc = openPdf(inputBytes);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             org.apache.pdfbox.pdmodel.font.PDFont font = org.apache.pdfbox.pdmodel.font.PDType1Font.HELVETICA_BOLD;
@@ -229,7 +222,10 @@ public class PdfProcessingService {
 
             for (int i = 0; i < totalPages; i++) {
                 PDPage page = doc.getPage(i);
-                PDRectangle mediaBox = page.getMediaBox();
+                PDRectangle crop = page.getCropBox();
+                int rotation = page.getRotation();
+                PDRectangle mediaBox = rotation == 90 || rotation == 270
+                    ? new PDRectangle(crop.getHeight(), crop.getWidth()) : crop;
 
                 String text = String.valueOf(currentNumber);
                 if (format.equals("pageX")) text = "Page " + currentNumber;
@@ -250,6 +246,14 @@ public class PdfProcessingService {
                 }
 
                 try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true)) {
+                    float x0 = crop.getLowerLeftX(), y0 = crop.getLowerLeftY();
+                    float x1 = crop.getUpperRightX(), y1 = crop.getUpperRightY();
+                    cs.transform(switch (rotation) {
+                        case 90 -> new Matrix(0,1,-1,0,x1,y0);
+                        case 180 -> new Matrix(-1,0,0,-1,x1,y1);
+                        case 270 -> new Matrix(0,-1,1,0,x0,y1);
+                        default -> Matrix.getTranslateInstance(x0,y0);
+                    });
                     cs.beginText();
                     cs.setFont(font, fontSize);
                     cs.newLineAtOffset(x, y);
@@ -267,66 +271,65 @@ public class PdfProcessingService {
     // ==========================================
     // HELPER METHODS
     // ==========================================
-    private List<Integer> parsePageListOrRange(String pagesStr, int totalPages) {
-        List<Integer> result = new ArrayList<>();
-        if (pagesStr == null || pagesStr.isBlank()) {
-            for (int i = 1; i <= totalPages; i++) result.add(i);
-            return result;
+    private PDDocument openPdf(byte[] data) throws IOException {
+        PDDocument pdf = PDDocument.load(data);
+        if (pdf.getNumberOfPages() == 0 || pdf.isEncrypted()) {
+            pdf.close();
+            throw new IllegalArgumentException("Choose a non-empty, unlocked PDF.");
         }
-        String cleaned = pagesStr.replaceAll("\\s+", "");
-        String[] tokens = cleaned.split(",");
-        for (String token : tokens) {
-            if (token.isEmpty()) continue;
-            if (token.contains("-")) {
-                String[] parts = token.split("-");
-                if (parts.length == 2) {
-                    try {
-                        int start = Integer.parseInt(parts[0]);
-                        int end = Integer.parseInt(parts[1]);
-                        if (start <= end) {
-                            for (int i = start; i <= end; i++) {
-                                if (i >= 1 && i <= totalPages) result.add(i);
-                            }
-                        }
-                    } catch (NumberFormatException ignored) {}
-                }
-            } else {
-                try {
-                    int p = Integer.parseInt(token);
-                    if (p >= 1 && p <= totalPages) result.add(p);
-                } catch (NumberFormatException ignored) {}
+        return pdf;
+    }
+
+    private void copyPage(PDDocument target, PDPage source) throws IOException {
+        PDPage page = target.importPage(source);
+        if (source.getResources() != null) page.setResources(source.getResources());
+    }
+
+    private List<Integer> parsePageListOrRange(String spec, int total) {
+        return parsePageListOrRange(spec, total, false);
+    }
+
+    private List<Integer> parsePageListOrRange(String spec, int total, boolean repeats) {
+        List<Integer> pages = new ArrayList<>();
+        Set<Integer> used = new HashSet<>();
+        if (spec == null || spec.isBlank()) throw new IllegalArgumentException("Enter page numbers.");
+        for (String part : spec.split(",", -1)) {
+            String[] ends = part.trim().split("\\s*-\\s*", -1);
+            int start, end;
+            try {
+                if (ends.length > 2) throw new NumberFormatException();
+                start = Integer.parseInt(ends[0]);
+                end = ends.length == 2 ? Integer.parseInt(ends[1]) : start;
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Use numbers or ranges like 1, 3-5.");
+            }
+            if (start < 1 || end < start || end > total)
+                throw new IllegalArgumentException("Use ascending ranges between 1 and " + total + ".");
+            for (int n = start; n <= end; n++) {
+                if (pages.size() >= Math.max(1000L, 2L * total)) throw new IllegalArgumentException("Too many repeated pages.");
+                pages.add(n);
+                if (!repeats && !used.add(n)) throw new IllegalArgumentException("Page " + n + " appears more than once.");
             }
         }
-        return result;
+        return pages;
     }
 
-    private int gridCols(int pagesPerSheet) {
-        return switch (pagesPerSheet) {
-            case 2 -> 1;
+    private int columns(int count, PDRectangle sheet, boolean booklet) {
+        boolean landscape = sheet.getWidth() > sheet.getHeight();
+        return switch (count) {
+            case 2 -> landscape || booklet ? 2 : 1;
             case 4 -> 2;
-            case 8 -> 2;
-            case 16 -> 4;
-            default -> 2;
-        };
-    }
-
-    private int gridRows(int pagesPerSheet) {
-        return switch (pagesPerSheet) {
-            case 2 -> 2;
-            case 4 -> 2;
-            case 8 -> 4;
-            case 16 -> 4;
-            default -> 2;
+            case 8 -> landscape ? 4 : 2;
+            default -> 4;
         };
     }
 
     private void drawOne(LayerUtility layer, PDDocument dest, PDDocument src, PDPageContentStream cs,
-                         int srcPageIndex0, int positionIndex, int pagesPerSheet, PDRectangle outSize) throws Exception {
+                         int srcPageIndex0, int positionIndex, int pagesPerSheet, int cols, PDRectangle outSize) throws Exception {
 
         if (srcPageIndex0 < 0 || srcPageIndex0 >= src.getNumberOfPages()) return;
 
-        int cols = gridCols(pagesPerSheet);
-        int rows = gridRows(pagesPerSheet);
+        int rows = pagesPerSheet / cols;
 
         float cellW = outSize.getWidth() / cols;
         float cellH = outSize.getHeight() / rows;

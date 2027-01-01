@@ -23,6 +23,11 @@ public class GlobalExceptionHandler {
                 .body(ex.getMessage());
     }
 
+    @ExceptionHandler(java.io.IOException.class)
+    public ResponseEntity<String> unreadable(java.io.IOException error) {
+        return ResponseEntity.badRequest().body("Unable to read the PDF. Choose a valid, unlocked file.");
+    }
+
     // 3. Catch all other weird PDF processing errors
     @ExceptionHandler(Exception.class)
     public ResponseEntity<String> handleGeneralException(Exception ex) {
@@ -30,6 +35,6 @@ public class GlobalExceptionHandler {
         ex.printStackTrace(); 
         
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body("An error occurred while processing the document: " + ex.getMessage());
+                .body("Processing failed. Please retry with a different PDF.");
     }
 }
